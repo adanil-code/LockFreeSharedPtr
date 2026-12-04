@@ -1,6 +1,6 @@
 # `RundownSharedPtr` Usage Guide & Patterns
 
-`rundown_shared_ptr.h` provides an epoch-based, NUMA- and cache-aware smart pointer for high-throughput user-mode applications on Windows, Linux, and macOS (x64 and ARM64). Short-lived readers scale wait-free across cores without mutating per-object reference counts, while writers publish updates lock-free and defer reclamation to an $O(1)$ two-phase epoch garbage collector.
+`rundown_shared_ptr.h` provides an epoch-based, NUMA- and cache-aware C++20 smart pointer for high-throughput user-mode applications on Windows, Linux, and macOS (x64 and ARM64). Short-lived readers scale wait-free across cores without mutating per-object reference counts, while writers publish updates lock-free and defer reclamation to an $O(1)$ two-phase epoch garbage collector.
 
 ---
 
@@ -98,7 +98,7 @@ size_t CountAllowedPackets(const std::vector<uint32_t>& packet_conn_counts) noex
 
     while (i < packet_conn_counts.size())
     {
-        const size_t chunk_end = std::min(packet_conn_counts.size(), i + BATCH_CHECKPOINT);
+        const size_t chunk_end = (std::min)(packet_conn_counts.size(), i + BATCH_CHECKPOINT);
 
         // Pin the epoch slot and control block once for up to 32 consecutive reads
         BatchedRundownGuard<NetworkConfig> batch_guard = g_NetConfig.acquire_batched();
@@ -134,12 +134,13 @@ When you need to hold the object across blocking calls or outside the immediate 
 
 ```cpp
 #include <chrono>
+#include <cstdint>
 #include <thread>
 #include "rundown_shared_ptr.h"
 
 extern RundownSharedPtr<NetworkConfig> g_NetConfig;
 
-void PerformBlockingHealthCheck() noexcept
+void PerformBlockingHealthCheck()
 {
     // 1. Promote the current object to a persistent reference-counted handle.
     //    The transient epoch rundown slot is released before load_persistent() returns.
@@ -171,8 +172,8 @@ To guarantee that an asynchronous task, thread-pool job, or stream context uses 
 
 ```cpp
 #include <cstdint>
-#include <queue>
 #include <mutex>
+#include <queue>
 #include <utility>
 #include "rundown_shared_ptr.h"
 
@@ -212,7 +213,7 @@ public:
     // Consumer: processes the task later using its captured snapshot
     bool TryProcessNext()
     {
-        PacketTask task(nullptr, 0);
+        PacketTask task(nullptr, 0u);
         {
             std::lock_guard<std::mutex> lock(mtx_);
             if (queue_.empty())
@@ -242,17 +243,19 @@ public:
 On multi-socket servers, you can query the discovered NUMA topology via `NumaAllocator` and allocate objects directly on a specific physical NUMA node with `MakeRundownSharedNuma<T>(preferred_node, ...)`:
 
 ```cpp
-#include <cstdio>
+#include <cstdint>
+#include <utility>
 #include <vector>
 #include "rundown_shared_ptr.h"
 
 // One cache-aligned rundown anchor per physical NUMA node
 RundownSharedPtr<NetworkConfig> g_NodeConfigs[NumaAllocator::MAX_NUMA_NODES];
 
-void InitializePerNodeConfigs()
+bool InitializePerNodeConfigs()
 {
     // 1. Query discovered online physical NUMA nodes
     const std::vector<uint32_t>& valid_nodes = NumaAllocator::GetValidNodes();
+    bool                         all_ok      = true;
 
     for (uint32_t node_id : valid_nodes)
     {
@@ -261,9 +264,13 @@ void InitializePerNodeConfigs()
                                                                                            10000u, // max_connections
                                                                                            500u,   // timeout_ms
                                                                                            true);  // jumbo_frames
-
-        g_NodeConfigs[node_id].store(std::move(node_cfg));
+        if (!node_cfg || !g_NodeConfigs[node_id].store(std::move(node_cfg)))
+        {
+            all_ok = false;
+        }
     }
+
+    return all_ok;
 }
 
 uint32_t ReadLocalNodeTimeout() noexcept
@@ -303,7 +310,8 @@ void OnMaintenanceTick() noexcept
 void ForceFullGarbageFlush() noexcept
 {
     // is_flush = true: waits until all pending epochs drain and releases cached blocks.
-    // Never call with is_flush = true from inside a read() lambda!
+    // Never call with is_flush = true from inside a read() lambda or while a
+    // BatchedRundownGuard<T> is active on the calling thread!
     SharedPtrGarbageCollector::get_instance().process_garbage_pipeline(true);
 }
 ```
@@ -316,6 +324,7 @@ For write-heavy workloads, register a high-watermark callback via `set_wake_call
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include "rundown_shared_ptr.h"
@@ -325,45 +334,59 @@ class RundownGcService
     std::mutex              mtx_;
     std::condition_variable cv_;
     std::thread             worker_;
+    std::atomic<bool>       wake_pending_{false};
+    std::atomic<bool>       stop_requested_{false};
 
-    inline static std::atomic<int32_t> wake_pending_{0};
-    inline static std::atomic<int32_t> stop_requested_{0};
-    inline static RundownGcService*    active_service_{nullptr};
+    inline static std::atomic<RundownGcService*> active_service_{nullptr};
+    inline static std::atomic<uint32_t>          in_flight_callbacks_{0u};
 
     // High-watermark callback invoked from store() when queue depth hits watermark.
-    // Uses an atomic 0 -> 1 transition check so writers only lock mtx_ once per cycle.
+    // Uses a seq_cst in-flight guard so Stop() never destroys mtx_/cv_ while a
+    // writer is executing this callback, and a 0 -> 1 transition so writers lock
+    // mtx_ at most once per wake cycle.
     static void OnGcWakeCallback() noexcept
     {
-        if (wake_pending_.exchange(1, std::memory_order_acq_rel) == 0)
+        in_flight_callbacks_.fetch_add(1u, std::memory_order_seq_cst);
+
+        if (RundownGcService* svc = active_service_.load(std::memory_order_seq_cst))
         {
-            if (RundownGcService* svc = active_service_)
+            if (!svc->wake_pending_.exchange(true, std::memory_order_acq_rel))
             {
+                try
                 {
-                    std::lock_guard<std::mutex> lock(svc->mtx_);
+                    {
+                        std::lock_guard<std::mutex> lock(svc->mtx_);
+                    }
+                    svc->cv_.notify_one();
                 }
-                svc->cv_.notify_one();
+                catch (...)
+                {
+                    // Never allow std::system_error to terminate a writer thread
+                }
             }
         }
+
+        in_flight_callbacks_.fetch_sub(1u, std::memory_order_release);
     }
 
-    void WorkerLoop() noexcept
+    void WorkerLoop()
     {
         SharedPtrGarbageCollector& gc = SharedPtrGarbageCollector::get_instance();
 
-        while (stop_requested_.load(std::memory_order_acquire) == 0)
+        while (!stop_requested_.load(std::memory_order_acquire))
         {
             {
                 std::unique_lock<std::mutex> lock(mtx_);
-                cv_.wait_for(lock, std::chrono::milliseconds(1000), []() noexcept
+                cv_.wait_for(lock, std::chrono::milliseconds(1000), [this]() noexcept
                 {
-                    return stop_requested_.load(std::memory_order_acquire) != 0 ||
-                           wake_pending_.load(std::memory_order_acquire) != 0;
+                    return stop_requested_.load(std::memory_order_acquire) ||
+                           wake_pending_.load(std::memory_order_acquire);
                 });
 
-                wake_pending_.store(0, std::memory_order_release);
+                wake_pending_.store(false, std::memory_order_release);
             }
 
-            if (stop_requested_.load(std::memory_order_acquire) != 0)
+            if (stop_requested_.load(std::memory_order_acquire))
             {
                 break;
             }
@@ -377,37 +400,85 @@ class RundownGcService
     }
 
 public:
-    void Start(int32_t high_watermark = 4096)
+    RundownGcService()                                   = default;
+    RundownGcService(const RundownGcService&)            = delete;
+    RundownGcService& operator=(const RundownGcService&) = delete;
+    RundownGcService(RundownGcService&&)                 = delete;
+    RundownGcService& operator=(RundownGcService&&)      = delete;
+
+    // Returns false if this or another RundownGcService is already active.
+    bool Start(int32_t high_watermark = 4096)
     {
-        stop_requested_.store(0, std::memory_order_relaxed);
-        wake_pending_.store(0, std::memory_order_relaxed);
-        active_service_ = this;
-
-        SharedPtrGarbageCollector::get_instance().set_wake_callback(OnGcWakeCallback,
-                                                                    high_watermark);
-        worker_ = std::thread(&RundownGcService::WorkerLoop, this);
-    }
-
-    void Stop() noexcept
-    {
-        // 1. Unregister callback before stopping the worker thread
-        SharedPtrGarbageCollector::get_instance().set_wake_callback(nullptr);
-
-        // 2. Signal stop and wake the worker
-        stop_requested_.store(1, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lock(mtx_);
-        }
-        
-        cv_.notify_one();
-
-        // 3. Join background thread
         if (worker_.joinable())
         {
-            worker_.join();
+            return false;
         }
 
-        active_service_ = nullptr;
+        stop_requested_.store(false, std::memory_order_relaxed);
+        wake_pending_.store(false, std::memory_order_relaxed);
+
+        RundownGcService* expected = nullptr;
+        if (!active_service_.compare_exchange_strong(expected, this, std::memory_order_seq_cst))
+        {
+            return false;
+        }
+
+        try
+        {
+            worker_ = std::thread(&RundownGcService::WorkerLoop, this);
+        }
+        catch (...)
+        {
+            active_service_.store(nullptr, std::memory_order_seq_cst);
+            while (in_flight_callbacks_.load(std::memory_order_seq_cst) != 0u)
+            {
+                std::this_thread::yield();
+            }
+            throw;
+        }
+
+        SharedPtrGarbageCollector::get_instance().set_wake_callback(&OnGcWakeCallback,
+                                                                    high_watermark);
+        return true;
+    }
+
+    // Never call Stop() while the calling thread holds a read() lambda or
+    // BatchedRundownGuard<T>, as WorkerLoop() runs a synchronous final flush.
+    void Stop() noexcept
+    {
+        RundownGcService* expected = this;
+        if (!active_service_.compare_exchange_strong(expected, nullptr, std::memory_order_seq_cst))
+        {
+            return; // Never started or already stopped
+        }
+
+        // 1. Unregister callback before draining active callers
+        SharedPtrGarbageCollector::get_instance().set_wake_callback(nullptr);
+
+        // 2. Wait for any in-flight OnGcWakeCallback() that observed 'this' to exit
+        while (in_flight_callbacks_.load(std::memory_order_seq_cst) != 0u)
+        {
+            std::this_thread::yield();
+        }
+
+        // 3. Signal stop, wake the worker, and join
+        stop_requested_.store(true, std::memory_order_release);
+        try
+        {
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+            }
+            cv_.notify_one();
+
+            if (worker_.joinable())
+            {
+                worker_.join();
+            }
+        }
+        catch (...)
+        {
+            // Unrecoverable OS synchronization error during teardown
+        }
     }
 
     ~RundownGcService() noexcept
@@ -432,7 +503,9 @@ Before terminating the process via `std::abort()`, `rundown_fatal_panic()` invok
 // Custom noexcept fatal error callback invoked prior to std::abort()
 void OnRundownSharedPtrFatalError(const char* reason) noexcept
 {
-    std::fprintf(stderr, "[CRITICAL] RundownSharedPtr invariant violation: %s\n", reason);
+    std::fprintf(stderr,
+                 "[CRITICAL] RundownSharedPtr invariant violation: %s\n",
+                 reason ? reason : "(null)");
     std::fflush(stderr);
 }
 

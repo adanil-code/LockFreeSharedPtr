@@ -181,7 +181,10 @@ When deferred garbage collection is not desired—or when concurrent writers mus
 AtomicSharedPtr<NetworkConfig> g_AtomicConfig;
 
 // Optional startup check confirming hardware 128-bit lock-free support on this build/target:
-// assert(g_AtomicConfig.is_lock_free());
+void VerifyAtomicLockFree() noexcept
+{
+    assert(g_AtomicConfig.is_lock_free());
+}
 
 // ----------------------------------------------------------------------------
 // 1. Reader Checkout (Zero-Indirection Dereference)

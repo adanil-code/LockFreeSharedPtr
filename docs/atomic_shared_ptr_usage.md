@@ -1,6 +1,7 @@
+
 # `AtomicSharedPtr` Usage Guide & Patterns
 
-`atomic_shared_ptr.h` provides a lock-free, thread-safe smart pointer system for high-throughput user-mode applications on Windows, Linux, and macOS (x64 and ARM64). Using a 128-bit atomic publication anchor (`AtomicSharedPtr<T>`) paired with a 64-bit packed split-reference control block (`ControlBlock<T>`) and a zero-indirection thread-local handle (`LocalSharedPtr<T>`), it delivers full `std::atomic<std::shared_ptr<T>>` semantic parity—including lock-free `exchange` and `compare_exchange_*`—with deterministic, immediate memory reclamation and no background garbage collector thread.
+`atomic_shared_ptr.h` provides a lock-free, thread-safe C++20 smart pointer system for high-throughput user-mode applications on Windows, Linux, and macOS (x64 and ARM64). Using a 128-bit atomic publication anchor (`AtomicSharedPtr<T>`) paired with a 64-bit packed split-reference control block (`ControlBlock<T>`) and a zero-indirection thread-local handle (`LocalSharedPtr<T>`), it delivers full `std::atomic<std::shared_ptr<T>>` semantic parity—including lock-free `exchange` and `compare_exchange_*`—with deterministic, immediate memory reclamation and no background garbage collector thread.
 
 ---
 
@@ -90,9 +91,9 @@ struct RoutingTable
     uint64_t              version;
     std::vector<uint32_t> active_routes;
 
-    RoutingTable(uint64_t                    ver,
-                 const std::vector<uint32_t>& routes) : version(ver),
-                                                        active_routes(routes)
+    RoutingTable(uint64_t              ver,
+                 std::vector<uint32_t> routes) noexcept : version(ver),
+                                                          active_routes(std::move(routes))
     {
     }
 };
@@ -109,16 +110,24 @@ uint64_t AppendRouteLockFree(uint32_t new_route_id)
     {
         const uint64_t next_version = expected ? (expected->version + 1ULL) : 1ULL;
 
+        // Reserve exact final capacity up front and move into RoutingTable
+        // so each CAS attempt performs a single vector allocation and copy.
         std::vector<uint32_t> updated_routes;
         if (expected)
         {
-            updated_routes = expected->active_routes;
+            updated_routes.reserve(expected->active_routes.size() + 1u);
+            updated_routes.assign(expected->active_routes.begin(),
+                                  expected->active_routes.end());
+        }
+        else
+        {
+            updated_routes.reserve(1u);
         }
         updated_routes.push_back(new_route_id);
 
         // 2. Construct the candidate replacement snapshot
         LocalSharedPtr<RoutingTable> desired = MakeLocalShared<RoutingTable>(next_version,
-                                                                             updated_routes);
+                                                                             std::move(updated_routes));
 
         // 3. Attempt atomic commit.
         //    - If another reader called load(), compare_exchange_strong retries internally.
@@ -167,21 +176,27 @@ bool TryInstallDefaultConfigIfEmpty()
 
 `exchange()` atomically replaces the anchor with a new `LocalSharedPtr<T>` and returns the displaced object as a `LocalSharedPtr<T>`, transferring the anchor's baseline internal reference directly to the caller and reconciling any accumulated reader `external_count` deltas.
 
-This pattern is ideal for lock-free double-buffering or periodic telemetry/log batch harvesting:
+This pattern is ideal for lock-free double-buffering or periodic telemetry/log batch harvesting. Because in-flight workers that loaded the displaced bucket prior to `exchange()` may still be incrementing its counters, the harvester waits for `old_bucket` to reach exclusive ownership (`use_count() == 1`) with an acquire fence before reading the finalized totals—guaranteeing zero lost increments and zero torn snapshots across x64 and ARM64:
 
 ```cpp
 #include <atomic>
 #include <cstdint>
+#include <thread>
 #include <utility>
 #include "atomic_shared_ptr.h"
 
 struct TelemetryBucket
 {
-    std::atomic<uint64_t> request_count{0};
-    std::atomic<uint64_t> error_count{0};
+    std::atomic<uint64_t> request_count{0ULL};
+    std::atomic<uint64_t> error_count{0ULL};
 };
 
-AtomicSharedPtr<TelemetryBucket> g_ActiveTelemetry(MakeLocalShared<TelemetryBucket>());
+AtomicSharedPtr<TelemetryBucket> g_ActiveTelemetry;
+
+void InitializeTelemetry()
+{
+    g_ActiveTelemetry.store(MakeLocalShared<TelemetryBucket>());
+}
 
 // ============================================================================
 // Worker Threads: Record metrics into the currently active bucket
@@ -191,16 +206,16 @@ void RecordRequestOutcome(bool is_error) noexcept
     LocalSharedPtr<TelemetryBucket> bucket = g_ActiveTelemetry.load();
     if (bucket)
     {
-        bucket->request_count.fetch_add(1, std::memory_order_relaxed);
+        bucket->request_count.fetch_add(1ULL, std::memory_order_relaxed);
         if (is_error)
         {
-            bucket->error_count.fetch_add(1, std::memory_order_relaxed);
+            bucket->error_count.fetch_add(1ULL, std::memory_order_relaxed);
         }
     }
 }
 
 // ============================================================================
-// Harvester Thread: Atomically swaps in a fresh bucket and reads the old one
+// Harvester Thread: Atomically swaps in a fresh bucket and reads final totals
 // ============================================================================
 void HarvestTelemetrySnapshot(uint64_t& out_requests,
                               uint64_t& out_errors)
@@ -210,18 +225,30 @@ void HarvestTelemetrySnapshot(uint64_t& out_requests,
     // Atomically swap in 'fresh_bucket' and take ownership of the displaced bucket
     LocalSharedPtr<TelemetryBucket> old_bucket = g_ActiveTelemetry.exchange(std::move(fresh_bucket));
 
-    if (old_bucket)
+    if (!old_bucket)
     {
-        out_requests = old_bucket->request_count.load(std::memory_order_acquire);
-        out_errors   = old_bucket->error_count.load(std::memory_order_acquire);
+        out_requests = 0ULL;
+        out_errors   = 0ULL;
+        return;
     }
-    else
+
+    // No new workers can obtain 'old_bucket' after exchange().
+    // Wait for any already-in-flight RecordRequestOutcome() calls to drop their handles.
+    while (old_bucket.use_count() > 1)
     {
-        out_requests = 0;
-        out_errors   = 0;
+        std::this_thread::yield();
     }
-} // old_bucket is destroyed once any in-flight RecordRequestOutcome() readers finish
+
+    // Synchronize-with departing workers' release/acq_rel reference-count decrements
+    // so every prior relaxed fetch_add() is guaranteed visible before reading.
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    out_requests = old_bucket->request_count.load(std::memory_order_relaxed);
+    out_errors   = old_bucket->error_count.load(std::memory_order_relaxed);
+}
 ```
+
+> **Non-Blocking Alternative:** If the harvester thread must never wait for preempted workers, flush `request_count` and `error_count` into a sink inside `~TelemetryBucket()` instead—the final reference drop already guarantees visibility of all worker increments with zero spinning.
 
 ---
 
@@ -305,7 +332,7 @@ public:
 
     bool RunNextJob()
     {
-        WorkItem item(nullptr, 0);
+        WorkItem item(nullptr, 0u);
         {
             std::lock_guard<std::mutex> lock(mtx_);
             if (queue_.empty())
@@ -338,6 +365,7 @@ You can also query hardware 128-bit lock-free support and pass explicit `std::me
 ```cpp
 #include <atomic>
 #include <cassert>
+#include <utility>
 #include "atomic_shared_ptr.h"
 
 extern AtomicSharedPtr<NetworkConfig> g_NetConfig;
@@ -382,11 +410,13 @@ Before terminating the process via `std::abort()`, `fatal_panic()` invokes a use
 // Custom noexcept fatal error callback invoked prior to std::abort()
 void OnAtomicSharedPtrFatalError(const char* reason) noexcept
 {
-    std::fprintf(stderr, "[CRITICAL] AtomicSharedPtr invariant violation: %s\n", reason);
+    std::fprintf(stderr,
+                 "[CRITICAL] AtomicSharedPtr invariant violation: %s\n",
+                 reason ? reason : "(null)");
     std::fflush(stderr);
 }
 
-void InitializeApplication()
+void InitializeApplication() noexcept
 {
     // Install custom fatal error handler (pass nullptr to restore default std::cerr output)
     SetAtomicPtrErrorHandler(&OnAtomicSharedPtrFatalError);
